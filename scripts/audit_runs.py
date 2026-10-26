@@ -9,8 +9,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
+    runs_dir = ROOT / "runs"
+    if not runs_dir.exists():
+        print(json.dumps({"runs": 0, "counts": {}, "incomplete_but_kept": []}, ensure_ascii=False, indent=2))
+        return 0
     runs = []
-    for folder in sorted((ROOT / "runs").iterdir()):
+    for folder in sorted(runs_dir.iterdir()):
         path = folder / "manifest.json"
         if not folder.is_dir() or not path.exists():
             continue

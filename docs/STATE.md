@@ -1,13 +1,13 @@
 # 项目状态与开发记忆
 
-更新时间：2026-10-23（Asia/Shanghai）。工程基座已落地；当前实验改为尺子与官方终态两条主终点，并已从代码移除 Judge 微调。真实模型研究结果仍待执行。
+更新时间：2026-10-26（Asia/Shanghai）。工程基座已落地。当前对照入口已接到命令和离线测试；真实模型研究结果仍待执行。A2/A3 保留为 legacy，不进入当前比较。
 
 ## 本轮计划核对
 
 - 批准计划完整归档：docs/PLAN.md；逐项状态、文件证据与阶段验收：docs/PLAN_CHECKLIST.md。
 - README顶部新增当前阶段入口，docs/NEXT_STEPS.md给出使用现有环境、配置接口、五任务运行与结果核对、后续实验顺序和Git准备。
 - docs/PREREGISTRATION.md与docs/manual_revision.md为待填写模板；不是已经完成的正式登记或人工实验。
-- 本轮重新运行 pytest：**36 passed**，1 个上游 audioop 弃用 warning；pip check 无依赖冲突。
+- 本轮重新运行 pytest：**48 passed**，1 个上游 audioop 弃用 warning。新增对照只验证契约，没有真实 API 数字。
 - 划分仍是 train54/dev20/test40。参考锁已去掉 JudgeLM 和 LlamaFactory。人工标注、v1 轨迹和研究结论不得标为完成。
 - 当前验收范围是工程/文档/离线闭环。整体研究计划明确标为未完成；下一阶段是配置接口并取得5任务真实API验收记录。
 
@@ -45,7 +45,7 @@
 
 | 检查 | 结果 |
 |---|---|
-| `.venv/Scripts/python.exe -m pytest -q` | **36 passed**，1 个上游 audioop 弃用 warning；去掉微调导出测试后仍通过 |
+| `.venv/Scripts/python.exe -m pytest -q` | **46 passed**，1 个上游 audioop 弃用 warning；对照入口的契约测试包含在内，不是真实模型结果 |
 | `python -m pip check` | No broken requirements found |
 | `python -m compileall -q src scripts` | 通过 |
 | `import dspy; dspy.GEPA` | DSPy3.4.1及GEPA集成可导入 |
@@ -63,7 +63,7 @@
 
 ## 当前限制
 
-- 尚无已配置的模型 API；没有真实模型提升结果。
+- high、65536 的五题冒烟 `runs/20261026T075817Z-collect-79d6752b` 已通过：status complete，benchmark_complete true，expected 5。5 题执行都 complete，官方奖励 4 个 1、任务 0 是 0。Judge 是 fail、fail、pass、pass、pass，parse_error 0，error 0。证据编号只写 `e1` 这种形式。助手上限仍是 2048。这只是训练 5 题、1 个 trial，不是能力结论。没有真实模型提升结果。
 - 人工 480 条标注、v1 轨迹、模拟题和测试 40 上的最终比较均待实验执行。当前项目不包含 Judge 微调。
 - 已配置仓库本地Git身份并推送到公开仓库`Josepheeeee/retail-agent-eval`（`main`）；早期“未提交/未推送”的记录已过时。
 - 公开内容不含密钥、私有轨迹、权重或运行结果；真实实验产物仍需脱敏后单独发布。
@@ -72,9 +72,17 @@
 - 没有执行AWM合成环境/长期记忆扩展。AWM锁定源码根目录未声明LICENSE，不将其源码并入本项目。
 - JD量化匹配只表示能力覆盖，不代表录用概率或真实运行效果；外部依赖份额是作者估值（±3–5pp），代码比例是测量值。
 
+## 已接入、尚未跑出现象的对照
+
+- `runtime-admit` 记录 DeepAgents、thin、Claude Code、vendor-agent-sdk 的三条准入。后两者在代码里的记录是不准入，因此没有官方终态。
+- `collect --runtime thin` 与 `--executor both`。双执行只允许训练划分、最多 5 题。
+- `judge` 的 `funnel-off`、`overall-only`、`drop-failed-calls`。C1 目前与 C0 删除同样的内部字段。
+- 修订臂 B/O/N/L/L_NO_LOCATION/L_SYNTHETIC/H 和模拟题 `generate-tasks` / `validate-tasks` 已有入口。问答对在筛选时因没有终态被拒绝。
+- 这些入口没有真实模型 run。想看到的现象写在 EXPERIMENTS 第 13 节，预注册表仍是未执行。
+
 ## 下一步
 
-1. 在本机.env配置Agent、用户、固定Judge接口；doctor后执行train的5任务真实API smoke，检查错误、Token与成本。
+1. 训练 5 题冒烟已通过。下一步跑 `runtime-admit` 和两条运行循环的 5 题 smoke。
 2. 人工校准Judge/Rubric，登记实际模型版本及预算，提交预注册；真实版本变动不得沿用不匹配的候选freeze。
 3. 未修改的助手跑出 v1 轨迹。盲标测试并封存，同时盲标训练和开发。记下测试上的两列指标。
 4. 按 EXPERIMENTS 第 12 章构建并筛选模拟题，只用于 v2、v3… 的训练侧。

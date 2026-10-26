@@ -432,6 +432,30 @@ def plot_report(payload: dict, output: Path):
         fig.savefig(output / "confusion.png", dpi=160); plt.close(fig)
 
 
+def _pass_after_earlier_fail(grade: Grade) -> bool:
+    seen_fail = False
+    for name in ("CTX", "OOSR", "OOC", "TCC", "CNT"):
+        layer = grade.layers.get(name)
+        if layer is None:
+            continue
+        if seen_fail and layer.status == "pass":
+            return True
+        if layer.status == "fail":
+            seen_fail = True
+    return False
+
+
+def arm_phenomena(grades: list[Grade]) -> dict:
+    """Counts the observations a contrast is meant to show. It does not decide a winner."""
+    return {"n": len(grades),
+            "pass": sum(g.overall == "pass" for g in grades),
+            "fail": sum(g.overall == "fail" for g in grades),
+            "abstain": sum(g.overall == "abstain" for g in grades),
+            "blocked_layers": sum(layer.status == "blocked" for g in grades for layer in g.layers.values()),
+            "unsupported_evidence": sum(len(g.unsupported_evidence) for g in grades),
+            "pass_after_earlier_fail": sum(_pass_after_earlier_fail(g) for g in grades)}
+
+
 def compare_judges(groups: dict[str, list[Grade]], gold: dict[str, str], output: Path):
     import matplotlib
     matplotlib.use("Agg")

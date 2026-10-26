@@ -16,6 +16,16 @@ from .judge import ModelEndpoint
 from .schema import Event, Trace
 
 
+def _execute_locally(holder, calls):
+    """Second execution of the same call. Tau still performs the official write."""
+    if not isinstance(holder, dict) or holder.get("environment") is None:
+        raise RuntimeError("double execution requires the tau environment")
+    for call in calls:
+        arguments = call.arguments if isinstance(call.arguments, dict) else {}
+        holder["environment"].use_tool(call.name, **arguments)
+        holder.setdefault("local_calls", []).append({"name": call.name, "arguments": arguments})
+
+
 def build_retail_graph(model, tool_schemas: list[dict], policy: str, prompt: str):
     from deepagents import create_deep_agent
     from langchain.agents.middleware import wrap_model_call
@@ -89,11 +99,75 @@ def make_tau_agent_class(prompt: str, endpoint: ModelEndpoint, config: dict, mod
             content = last.content if isinstance(last.content, str) else "".join(b.get("text", "") for b in last.content if isinstance(b, dict))
             if calls:
                 content = None  # tau protocol disallows prose alongside tool calls.
+                if config.get("executor") == "both":
+                    _execute_locally(config.get("_environment_holder"), calls)
             usage = last.usage_metadata or {}
             return AssistantMessage(role="assistant", content=content, tool_calls=calls or None,
                                     usage=usage), state
 
     return RetailDeepAgent
+
+
+def make_thin_agent_class(prompt: str, endpoint: ModelEndpoint, config: dict, model_factory=None):
+    """Same retail tools and tau execution, without the DeepAgents graph."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage as LCToolMessage
+    from langchain_openai import ChatOpenAI
+    from tau2.agent.base_agent import HalfDuplexAgent
+    from tau2.data_model.message import AssistantMessage, MultiToolMessage, ToolCall
+
+    class RetailThinAgent(HalfDuplexAgent):
+        def __init__(self, tools, domain_policy, **kwargs):
+            super().__init__(tools, domain_policy)
+            self.model = (model_factory or ChatOpenAI)(model=endpoint.model, api_key=endpoint.api_key, base_url=endpoint.base_url,
+                                    temperature=config["temperature"], max_tokens=config["max_output_tokens"],
+                                    timeout=config["api_timeout"], max_retries=config["transport_retries"])
+            self.schemas = [t.openai_schema for t in tools]
+            self.bound = self.model.bind_tools(self.schemas)
+            self.prompt = prompt + "\nOnly the provided retail tools are available.\n<policy>\n" + domain_policy + "\n</policy>"
+
+        def get_init_state(self, message_history=None):
+            messages = []
+            for m in message_history or []:
+                if m.role == "assistant":
+                    calls = [{"id": c.id, "name": c.name, "args": c.arguments} for c in m.tool_calls or []]
+                    messages.append(AIMessage(content=m.content or "", tool_calls=calls))
+                elif m.role == "user":
+                    messages.append(HumanMessage(content=m.content or ""))
+                elif m.role == "tool":
+                    messages.append(LCToolMessage(content=m.content or "", tool_call_id=m.id))
+                else:
+                    raise ValueError("unsupported private/system history")
+            return {"messages": messages}
+
+        def set_seed(self, seed):
+            if hasattr(self.model, "seed"):
+                self.model.seed = seed
+
+        @classmethod
+        def is_stop(cls, message):
+            return bool(message.content and "###STOP###" in message.content)
+
+        def generate_next_message(self, message, state):
+            incoming = message.tool_messages if isinstance(message, MultiToolMessage) else [message]
+            for m in incoming:
+                if m.role == "tool":
+                    state["messages"].append(LCToolMessage(content=m.content or "", tool_call_id=m.id))
+                else:
+                    state["messages"].append(HumanMessage(content=m.content or ""))
+            last = self.bound.invoke(state["messages"])
+            if not isinstance(last, AIMessage):
+                raise RuntimeError("thin loop did not emit an assistant message")
+            state["messages"].append(last)
+            calls = [ToolCall(id=c["id"], name=c["name"], arguments=c["args"], requestor="assistant") for c in last.tool_calls]
+            content = last.content if isinstance(last.content, str) else "".join(b.get("text", "") for b in last.content if isinstance(b, dict))
+            if calls:
+                content = None
+                if config.get("executor") == "both":
+                    _execute_locally(config.get("_environment_holder"), calls)
+            return AssistantMessage(role="assistant", content=content, tool_calls=calls or None,
+                                    usage=last.usage_metadata or {}), state
+
+    return RetailThinAgent
 
 
 def reference_version(reference: Path):
@@ -114,7 +188,16 @@ def load_tau(reference: Path):
 
 
 def run_tau_task(reference: Path, task_id: str, split: str, prompt: str, group: str, trial: int, seed: int,
-                 config: dict, optimization_seed: int | None = None, raw_callback=None) -> tuple[Trace, dict]:
+                 config: dict, optimization_seed: int | None = None, raw_callback=None,
+                 backend="deepagents", executor="tau") -> tuple[Trace, dict]:
+    if backend not in {"deepagents", "thin"}:
+        raise ValueError("runtime is not admitted for an official retail comparison")
+    if executor not in {"tau", "both"}:
+        raise ValueError("unknown executor")
+    if executor == "both" and split != "train":
+        raise ValueError("double execution is limited to train tasks")
+    holder = {"environment": None, "local_calls": []}
+    config = {**config, "executor": executor, "_environment_holder": holder}
     agent_ep, user_ep, judge_ep = (ModelEndpoint.from_env(r) for r in ("agent", "user", "judge"))
     load_tau(reference)
     from tau2.data_model.simulation import TextRunConfig
@@ -129,8 +212,8 @@ def run_tau_task(reference: Path, task_id: str, split: str, prompt: str, group: 
     nl.DEFAULT_LLM_NL_ASSERTIONS_ARGS = {"api_base": judge_ep.base_url, "api_key": judge_ep.api_key,
                                       "temperature": config["temperature"], "timeout": config["api_timeout"],
                                       "num_retries": config["transport_retries"], "max_tokens": config["max_output_tokens"]}
-    cls = make_tau_agent_class(prompt, agent_ep, config)
-    factory_name = "retail_deepagents"
+    cls = make_thin_agent_class(prompt, agent_ep, config) if backend == "thin" else make_tau_agent_class(prompt, agent_ep, config)
+    factory_name = "retail_thin" if backend == "thin" else "retail_deepagents"
     # Registration is changed only between serial tasks; concurrent collection is prohibited.
     registry._agent_factories.pop(factory_name, None)
     registry.register_agent_factory(lambda tools, domain_policy, **kw: cls(tools, domain_policy), name=factory_name)
@@ -162,6 +245,7 @@ def run_tau_task(reference: Path, task_id: str, split: str, prompt: str, group: 
         # Same official builder/evaluator, split at the persistence boundary so
         # an NL evaluator outage cannot erase an already executed trajectory.
         orchestrator = build_orchestrator(tau_config, task, seed=seed)
+        holder["environment"] = orchestrator.environment
         sim = orchestrator.run()
         sim.policy = orchestrator.environment.get_policy()
         raw = sim.model_dump(mode="json")
@@ -191,11 +275,14 @@ def run_tau_task(reference: Path, task_id: str, split: str, prompt: str, group: 
                           "reference_commit": reference_version(reference)}
         return Trace(trace_id=tid, task_id=task_id, split=split, source="live", agent_version=group,
                      model=agent_ep.model, trial=trial, optimization_seed=optimization_seed, policy=policy,
+                     backend=backend, executor=executor, reward_source="official",
                      events=events, reference=reference_info, elapsed_seconds=time.perf_counter() - started,
                      usage={"agent_cost": raw.get("agent_cost"), "user_cost": raw.get("user_cost"),
                             "official_judge": [{"usage": m.get("usage"), "cost": m.get("cost")} for m in official_responses],
                             "messages": [{"role": m.get("role"), "usage": m.get("usage")} for m in raw.get("messages", []) if m.get("usage")]},
-                     metadata={"seed": seed, "termination_reason": raw.get("termination_reason"),
+                     metadata={"seed": seed, "backend": backend, "executor": executor,
+                               "local_calls": list(holder["local_calls"]),
+                               "termination_reason": raw.get("termination_reason"),
                                "mutating_tools": [t.name for t in orchestrator.environment.get_tools() if orchestrator.environment.tools.tool_mutates_state(t.name)],
                                "endpoints": [e.public() for e in (agent_ep, user_ep, judge_ep)]}), raw
     except Exception as exc:
@@ -210,6 +297,7 @@ def run_tau_task(reference: Path, task_id: str, split: str, prompt: str, group: 
             raw_callback("error", raw)
         return Trace(trace_id=tid, task_id=task_id, split=split, source="live", agent_version=group,
                      model=agent_ep.model, trial=trial, optimization_seed=optimization_seed, policy=policy,
+                     backend=backend, executor=executor,
                      events=[Event(id=f"e{i}", role=m["role"], content=m.get("content") or "", tool_calls=m.get("tool_calls") or [])
                              for i, m in enumerate(raw.get("messages", [])) if m.get("role") in {"assistant", "user", "tool"}],
                      status="error", error=type(exc).__name__, elapsed_seconds=time.perf_counter() - started), raw

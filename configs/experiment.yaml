@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 project: retail-agent-eval
 source: tau-bench-v1.0.1-retail
 reference_path: external/tau-bench
@@ -11,6 +11,9 @@ feedback_prompt: prompts/feedback.md
 judge_version: strong-layered-v1
 max_steps: 60
 max_output_tokens: 2048
+judge_max_output_tokens: 65536
+judge_reasoning_effort: high
+judge_api_timeout: 900
 temperature: 0.0
 api_timeout: 120
 transport_retries: 2
@@ -22,15 +25,22 @@ max_feedback_chars: 12000
 bootstrap_samples: 10000
 annotation_targets: {train: 240, dev: 80, test: 160}
 budget:
-  max_task_runs: 0
-  price_input_per_million: null
-  price_output_per_million: null
+  max_task_runs: 5
+  price_input_per_million: 0.3
+  price_output_per_million: 1.2
   currency: USD
-  note: 0 means local-only; a remote endpoint must set max_task_runs before any batch run.
+  note: Smoke cap of 5 task runs. Rates are DeepSeek-flash peak cache-miss USD per 1M tokens from the 2026-10-26 price page. Off-peak is half; cache hits cost less. This is the ledger rate, not a predicted invoice.
 groups:
-  A0: {feedback: none, description: baseline}
-  A1: {feedback: manual, description: manual revision, max_dev_tasks: 20, max_hours: 2}
-  A2: {feedback: natural, description: normal GEPA}
-  A3: {feedback: layered, description: GEPA with layered attribution}
-  A3_no_layer: {feedback: no_layer, description: remove layer information}
-  A3_no_evidence: {feedback: no_evidence, description: remove evidence locations}
+  A0: {feedback: none, description: baseline, legacy: false}
+  A1: {feedback: manual, description: manual revision, max_dev_tasks: 20, max_hours: 2, legacy: false}
+  B: {feedback: none, description: unrevised agent, legacy: false}
+  O: {feedback: outcome, description: outcome only, legacy: false}
+  N: {feedback: natural_diagnosis, description: same diagnosis in prose, legacy: false}
+  L: {feedback: layered_diagnosis, description: same diagnosis structured, legacy: false}
+  L_NO_LOCATION: {feedback: no_location, description: strip explicit locations, legacy: false}
+  L_SYNTHETIC: {feedback: layered_diagnosis, description: layered feedback plus synthetic slots, legacy: false}
+  H: {feedback: manual, description: human revision on train tasks, max_train_tasks: 20, max_hours: 2, legacy: false}
+  A2: {feedback: natural, description: legacy GEPA natural feedback, legacy: true}
+  A3: {feedback: layered, description: legacy GEPA layered feedback, legacy: true}
+  A3_no_layer: {feedback: no_layer, description: legacy ablation, legacy: true}
+  A3_no_evidence: {feedback: no_evidence, description: legacy ablation, legacy: true}

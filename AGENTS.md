@@ -14,7 +14,7 @@ docs/PLAN.md保存批准计划，docs/PLAN_CHECKLIST.md是逐项验收，docs/NE
 - Agent 实验固定 Judge；Judge 实验固定轨迹。环境检查、官方评分、人工金标、教师标签分开记录。
 - 证据不足是 abstain；解析失败是 parse_error；基础设施异常是 error。均不得默认通过。
 - 不制造提升数字，不把 fixture/demo 当作真实模型实验。报告负结果及缺失运行。
-- 当前进步不看 A3−A2，也不做 Judge 微调。只改 Agent 提示词、Judge 提示词、Rubric 或清洗。GEPA 代码保留，不作为当前主终点。
+- 当前进步不看 A3−A2，也不做 Judge 微调。只改 Agent 提示词、Judge 提示词、Rubric 或清洗。GEPA 代码保留为 legacy，不作为当前主终点。DeepAgents 是主运行循环，薄循环是同一模型、同一零售工具下的对照。Claude Code 和未通过准入的大公司产品只留接口记录，不进入官方终态比较。
 - 密钥只放 .env，禁止提交原始私密数据、模型权重及含秘密的配置快照。
 
 ## 工程要求

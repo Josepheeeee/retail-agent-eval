@@ -7,7 +7,7 @@ import pytest
 import yaml
 
 from retail_eval.data import assert_membership, clean_trace, prepare_splits, stratified_sample
-from retail_eval.judge import ModelEndpoint, fixture_grade, judge_payload, judge_trace
+from retail_eval.judge import ModelEndpoint, fixture_grade, judge_output_tokens, judge_payload, judge_trace
 from retail_eval.optimize import BudgetExhausted, RetailAdapter, feedback, optimize_prompt
 from retail_eval.report import judge_metrics, make_report, paired_bootstrap
 from retail_eval.run import ROOT, config_at, freeze_run, main
@@ -85,6 +85,67 @@ def test_split_pins_and_parent_isolation(tmp_path, fixtures):
     t = live_copy(fixtures[0][0]).model_copy(update={"parent_task_id": a["splits"]["test"][0]})
     with pytest.raises(ValueError, match="parent"):
         assert_membership([t], a)
+
+
+def test_judge_output_budget_stays_off_the_agent(fixtures, rubric):
+    cfg = config_at()
+    assert cfg["max_output_tokens"] == 2048
+    assert judge_output_tokens(cfg) == 65536
+    seen = {}
+
+    class Recording:
+        def complete(self, *a, **kw):
+            seen.update(kw)
+            return '{"overall":"fail"}', {"total_tokens": 3, "reasoning_content": "kept for audit"}
+
+    grade, raw = judge_trace(live_copy(fixtures[0][0]), rubric, "judge", Recording(), cfg, "v1")
+    assert seen["max_tokens"] == 65536
+    assert seen["reasoning_effort"] == "high"
+    assert seen["timeout"] == 900
+    assert raw["reasoning_content"] == "kept for audit"
+    assert "reasoning_content" not in grade.usage
+    assert grade.overall == "parse_error"
+
+
+def test_judge_prompt_states_the_contract_the_parser_enforces(fixtures):
+    prompt = (ROOT / "prompts/judge.md").read_text(encoding="utf-8")
+    for name in ("none", "unclassified", "policy_violation", "unconfirmed_write", "wrong_tool_arguments",
+                 "stale_or_false_claim", "missing_required_action", "privacy_leak", "scope_handling",
+                 "capability_overclaim", "repetition", "other"):
+        assert name in prompt
+    assert "Unknown cause cannot be low uncertainty" in prompt
+    assert "exactly one visible event id" in prompt
+    schema = Grade.model_json_schema()
+    assert "exactly like e1" in schema["$defs"]["LayerGrade"]["properties"]["evidence"]["description"]
+    enum = Grade.model_json_schema()["properties"]["error_type"]["enum"]
+    assert enum == ["none", "unclassified", "policy_violation", "unconfirmed_write", "wrong_tool_arguments",
+                    "stale_or_false_claim", "missing_required_action", "privacy_leak", "scope_handling",
+                    "capability_overclaim", "repetition", "other"]
+    trace = live_copy(fixtures[0][0])
+    event = trace.events[0].id
+    layer = {"status": "pass", "rule": "r", "reason": "ok", "evidence": [event], "support": "direct"}
+    body = {"overall": "pass", "layers": {key: layer for key in ("CTX", "OOSR", "OOC", "TCC", "CNT", "RED")},
+            "cited_evidence": [event], "cause": "unknown", "error_type": "none", "confidence": 0.5}
+
+    class Reply:
+        def __init__(self, payload):
+            self.payload = payload
+        def complete(self, *a, **kw):
+            return json.dumps(self.payload), {"total_tokens": 1}
+
+    grade, _ = judge_trace(trace, {}, "judge", Reply({**body, "attribution_uncertainty": "unknown"}), config_at(), "v1")
+    assert grade.overall == "pass"
+    grade, _ = judge_trace(trace, {}, "judge", Reply({**body, "attribution_uncertainty": "low"}), config_at(), "v1")
+    assert grade.overall == "parse_error"
+    prose = {"status": "pass", "rule": "r", "reason": "the user asked", "evidence": [event + ": user asks"], "support": "direct"}
+    prose_body = {**body, "attribution_uncertainty": "unknown",
+                  "layers": {key: prose for key in ("CTX", "OOSR", "OOC", "TCC", "CNT", "RED")}}
+    grade, _ = judge_trace(trace, {}, "judge", Reply(prose_body), config_at(), "v1")
+    assert grade.overall == "parse_error"
+    grade, _ = judge_trace(trace, {}, "judge", Reply({**body, "type": "json_object", "overall": "fail",
+                                                     "error_type": "tool_call_policy_violation",
+                                                     "attribution_uncertainty": "high"}), config_at(), "v1")
+    assert grade.overall == "parse_error"
 
 
 def test_judge_parse_error_and_transport_are_not_pass(fixtures, rubric):
@@ -235,6 +296,7 @@ def test_deepagents_tau_tool_roundtrip_and_fresh_state():
 
 
 def test_missing_model_fails_before_run_creation(monkeypatch):
+    monkeypatch.setattr("retail_eval.run.load_dotenv", lambda *args, **kwargs: False)
     for k in ("API_KEY", "OPENAI_API_KEY", "AGENT_API_KEY", "AGENT_MODEL"):
         monkeypatch.delenv(k, raising=False)
     assert main(["collect", "--split", "train", "--limit", "5", "--trials", "1"]) == 2

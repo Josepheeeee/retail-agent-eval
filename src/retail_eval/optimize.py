@@ -144,3 +144,52 @@ def plot_optimization(ledger, output: Path, dev_ids: set[str]):
         ax.plot(*zip(*points), marker="o")
     ax.set(xlabel="Task scoring calls (including development)", ylabel="Fixed development official reward", title="Development curve — not held-out test")
     fig.savefig(output / "optimization.png", dpi=160); plt.close(fig)
+
+
+def shared_diagnosis(trace: Trace, grade: Grade) -> dict:
+    if trace.split == "test" or trace.source != "live":
+        raise ValueError("revision reads live train or dev traces only")
+    return {"overall": grade.overall, "official_reward": trace.reference.get("official_reward"),
+            "cause": grade.cause, "location": grade.suggested_location,
+            "earliest": grade.earliest_error_event, "recommendation": grade.recommendation,
+            "facts": [{"layer": key, "status": layer.status, "rule": layer.rule, "reason": layer.reason,
+                       "evidence": list(layer.evidence)} for key, layer in grade.layers.items() if layer.status != "blocked"]}
+
+
+def render_revision(diagnosis: dict, style: str) -> dict:
+    """O, N and L share one diagnosis. Only the rendering changes, except O which omits it."""
+    if style == "O":
+        return {"overall": diagnosis["overall"], "official_reward": diagnosis["official_reward"]}
+    facts = diagnosis["facts"]
+    if style == "L_NO_LOCATION":
+        facts = [{key: value for key, value in row.items() if key != "evidence"} for row in facts]
+        rendered = {"facts": facts, "cause": diagnosis["cause"], "recommendation": diagnosis["recommendation"]}
+        if any(token in json.dumps(rendered) for token in ("e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9")):
+            raise ValueError("location leakage")
+        return rendered
+    if style == "N":
+        prose = "\n".join(f"{row['layer']} {row['status']}: {row['rule']} {row['reason']} events={','.join(row['evidence'])}" for row in facts)
+        return {"prose": prose, "cause": diagnosis["cause"], "location": diagnosis["location"],
+                "earliest": diagnosis["earliest"], "recommendation": diagnosis["recommendation"]}
+    if style == "L":
+        return {"facts": facts, "cause": diagnosis["cause"], "location": diagnosis["location"],
+                "earliest": diagnosis["earliest"], "recommendation": diagnosis["recommendation"]}
+    raise ValueError("unknown revision style")
+
+
+def revise_rounds(prompt: str, tasks: list[dict], style: str, seed: int, propose, rounds=3, per_round=10) -> list[dict]:
+    if style not in {"O", "N", "L", "L_NO_LOCATION"}:
+        raise ValueError("unknown revision style")
+    if any(item.get("split") == "test" for item in tasks):
+        raise ValueError("test traces cannot enter revision")
+    ordered = sorted(tasks, key=lambda item: digest({"seed": seed, "task": item["task_id"], "round": 0}))
+    current = prompt
+    saved = []
+    for round_id in range(rounds):
+        batch = ordered[:per_round]
+        rendered = [render_revision(item["diagnosis"], style) for item in batch]
+        current = propose(current, rendered, round_id)
+        if not isinstance(current, str) or not current.strip():
+            raise ValueError("revision must return an agent prompt")
+        saved.append({"round": round_id, "prompt": current, "prompt_sha256": digest(current), "rendered": rendered})
+    return saved

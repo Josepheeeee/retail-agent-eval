@@ -105,3 +105,26 @@ git commit -m 'Build retail agent evaluation foundation and experiment protocol'
 之后在GitHub确定目标仓库及可见性，核对授权再添加remote与push；本工程未自动创建远端或公开原始轨迹。原计划中“源码/配置可分发”与“原始模型轨迹可公开”是两项不同的验收，发布前仍需按来源和隐私检查。
 
 第一项实际待办是**配置本机模型API并完成第3节**，不是重新建设文件夹。完成后把真实run与状态更新到STATE.md和PLAN_CHECKLIST.md。
+
+## 7. 对照入口
+
+真实调用仍从第 3 节开始。下面的命令只在接口验收之后使用，而且都不读取测试 40 来选择版本。A2/A3 的 `optimize` 仍在，标记为 legacy，不排进当前对照。
+
+```powershell
+& $py -m retail_eval.run runtime-admit
+& $py -m retail_eval.run campaign-plan
+& $py -m retail_eval.run collect --split train --group B --runtime thin --limit 5 --trials 1
+& $py -m retail_eval.run collect --split train --group B --executor both --limit 5 --trials 1
+```
+
+`runtime-admit` 不调用模型。Claude Code 和大公司产品若三条准入有任意一条不成立，就停在 `admission.json`，不要为它们计算官方终态。薄循环和双执行都要在 manifest 里看到 `factors`。双执行只允许训练划分、最多 5 题。
+
+v1 轨迹冻结之后，才对同一份轨迹重打：
+
+```powershell
+& $py -m retail_eval.run judge --traces <v1/traces.jsonl> --version funnel-off --profile funnel-off
+& $py -m retail_eval.run judge --traces <v1/traces.jsonl> --version overall-only --profile overall-only
+& $py -m retail_eval.run judge --traces <v1/traces.jsonl> --version drop-failed --cleaning drop-failed-calls
+```
+
+模拟题草稿用 `generate-tasks --parent <训练任务>`，再用 `validate-tasks` 留下淘汰记录。问答对应因没有可执行终态被拒绝。每条对照想看到的现象写在 [EXPERIMENTS.md](EXPERIMENTS.md) 第 13 节；没有真实 run 时保持未执行。

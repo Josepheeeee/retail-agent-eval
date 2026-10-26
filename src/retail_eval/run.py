@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from .data import (assert_membership, blind_packets, clean_trace, prepare_splits,
                    unblind_annotations, verbosity_variant)
 from .judge import ModelEndpoint, fixture_grade, judge_trace
-from .report import compare_judges, judge_metrics, make_report, paired_bootstrap, verbosity_consistency
+from .report import arm_phenomena, compare_judges, judge_metrics, make_report, paired_bootstrap, verbosity_consistency
 from .schema import Grade, Trace, digest, read_jsonl, validate_grade, write_json, write_jsonl
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -132,7 +132,7 @@ def protocol_signature(manifest):
 
 
 def collect_one(output, reference, task_id, split, prompt, group, trial, seed, cfg, rubric,
-                opt_seed=None, call=None):
+                opt_seed=None, call=None, backend="deepagents", executor="tau"):
     from .agent import run_tau_task
     name = f"{group}-s{opt_seed}-t{task_id}-r{trial}" + (f"-c{call}" if call is not None else "")
     def raw_callback(stage, payload):
@@ -140,7 +140,8 @@ def collect_one(output, reference, task_id, split, prompt, group, trial, seed, c
         if destination.exists():
             raise ValueError("raw artifacts cannot be overwritten")
         write_json(destination, payload)
-    raw_trace, _ = run_tau_task(reference, task_id, split, prompt, group, trial, seed, cfg, opt_seed, raw_callback)
+    raw_trace, _ = run_tau_task(reference, task_id, split, prompt, group, trial, seed, cfg, opt_seed, raw_callback,
+                                backend=backend, executor=executor)
     raw_trace.trace_id = name
     raw_trace.metadata["candidate_sha256"] = digest({"agent_prompt": prompt})
     write_json(output / "raw" / (name + ".trace.json"), raw_trace.model_dump())
@@ -191,12 +192,27 @@ def cli_parser():
     q.add_argument("--limit", type=int); q.add_argument("--trials", type=int, default=3)
     q.add_argument("--optimization-seed", type=int); q.add_argument("--prompt", type=Path)
     q.add_argument("--frozen", type=Path)
-    q = sub.add_parser("optimize"); q.add_argument("--group", choices=["A2", "A3", "A3_no_layer", "A3_no_evidence"], required=True)
+    q.add_argument("--runtime", choices=["deepagents", "thin"], default="deepagents")
+    q.add_argument("--executor", choices=["tau", "both"], default="tau")
+    q = sub.add_parser("optimize", help="Legacy GEPA entry. Not a current comparison.")
+    q.add_argument("--group", choices=["A2", "A3", "A3_no_layer", "A3_no_evidence"], required=True)
     q.add_argument("--seed", type=int, choices=[42, 43, 44], required=True)
     q = sub.add_parser("freeze"); q.add_argument("--run", type=Path, required=True)
     q = sub.add_parser("judge"); q.add_argument("--traces", type=Path, required=True)
     q.add_argument("--role", default="judge"); q.add_argument("--version", required=True)
     q.add_argument("--generic", action="store_true")
+    q.add_argument("--profile", choices=["layered", "funnel-off", "overall-only"], default="layered")
+    q.add_argument("--cleaning", choices=["C0", "C1", "drop-failed-calls"], default="C0")
+    q = sub.add_parser("runtime-admit")
+    q = sub.add_parser("campaign-plan")
+    q = sub.add_parser("campaign-init"); q.add_argument("--name", required=True)
+    q = sub.add_parser("freeze-campaign"); q.add_argument("--campaign", type=Path, required=True)
+    q = sub.add_parser("generate-tasks"); q.add_argument("--parent", required=True); q.add_argument("--output", type=Path, required=True)
+    q = sub.add_parser("validate-tasks"); q.add_argument("--drafts", type=Path, required=True); q.add_argument("--output", type=Path, required=True)
+    q = sub.add_parser("revise-agent"); q.add_argument("--arm", required=True); q.add_argument("--seed", type=int, required=True)
+    q.add_argument("--traces", type=Path, required=True)
+    q = sub.add_parser("judge-matrix"); q.add_argument("--traces", type=Path, required=True)
+    q.add_argument("--prompt-snapshot", type=Path); q.add_argument("--rubric-snapshot", type=Path)
     q = sub.add_parser("judge-robustness"); q.add_argument("--traces", type=Path, required=True)
     q.add_argument("--role", default="judge"); q.add_argument("--version", default="verbosity-v1")
     q = sub.add_parser("report"); q.add_argument("--run", type=Path, required=True)
@@ -232,7 +248,7 @@ def execute(args, cfg, rubric):
     if cmd == "doctor":
         result = {"python": platform.python_version(), "python_3_12": sys.version_info[:2] == (3, 12), "root": str(ROOT),
                   "reference_available": (reference / "data/tau2/domains/retail/tasks.json").exists(), "roles": {}}
-        for role in ("agent", "user", "judge", "reflection"):
+        for role in ("agent", "user", "judge", "reflection", "generator", "checker", "official_nl", "second_agent"):
             try:
                 result["roles"][role] = ModelEndpoint.from_env(role).public()
             except ValueError:
@@ -265,6 +281,10 @@ def execute(args, cfg, rubric):
         if cmd == "collect":
             if args.group not in cfg["groups"]:
                 raise ValueError("unknown registered group")
+            if args.runtime not in {"deepagents", "thin"}:
+                raise ValueError("runtime is not admitted")
+            if args.executor == "both" and (args.split != "train" or args.limit is None or not 1 <= args.limit <= 5):
+                raise ValueError("double execution is a train probe of at most 5 tasks")
             if args.group.startswith(("A2", "A3")) and args.optimization_seed not in cfg["optimization_seeds"]:
                 raise ValueError("optimized candidates require their registered optimization seed")
             if args.prompt:
@@ -289,14 +309,17 @@ def execute(args, cfg, rubric):
                 finish(output, manifest, status="rejected")
                 raise ValueError("protocol/model/source changed since candidate freeze")
             manifest.update(group=args.group, split=args.split, optimization_seed=args.optimization_seed,
-                            frozen_candidate=frozen)
+                            frozen_candidate=frozen, legacy=bool(cfg["groups"][args.group].get("legacy")),
+                            factors={"model": public["agent"]["model"], "runtime": args.runtime, "executor": args.executor,
+                                     "prompt_sha256": digest(prompt), "rubric_profile": "layered", "cleaning_profile": "C0"})
             write_json(output / "manifest.json", manifest)
             traces, grades = [], []
             try:
                 for task_id in ids:
                     for trial in range(args.trials):
                         t, g = collect_one(output, reference, task_id, args.split, prompt, args.group, trial,
-                                           cfg["trial_seeds"][trial], cfg, rubric, args.optimization_seed)
+                                           cfg["trial_seeds"][trial], cfg, rubric, args.optimization_seed,
+                                           backend=args.runtime, executor=args.executor)
                         traces.append(t); grades.append(g)
                 assert_membership(traces, m)
                 make_report(traces, grades, output / "report")
@@ -331,21 +354,29 @@ def execute(args, cfg, rubric):
         if not traces or any(t.source != "live" for t in traces):
             raise ValueError("model judge experiments require live trajectories")
         assert_membership(traces, split_manifest())
+        profile = "overall-only" if args.generic else args.profile
+        traces = [clean_trace(trace, args.cleaning) for trace in traces]
         endpoint = ModelEndpoint.from_env(args.role)
         output, manifest = new_run("judge", cfg, [args.role])
         manifest["input_traces_sha256"] = digest([t.model_dump() for t in traces])
+        manifest["factors"] = {"model": endpoint.model, "runtime": "frozen-trace", "executor": "tau",
+                               "prompt_sha256": digest((ROOT / cfg["judge_prompt"]).read_text(encoding="utf-8")),
+                               "rubric_profile": profile, "cleaning_profile": args.cleaning}
         write_jsonl(output / "traces.jsonl", traces)
         folder = output / args.version
         folder.mkdir()
         write_jsonl(folder / "traces.jsonl", traces)
         grades = []
-        prompt_text = (ROOT / cfg["judge_prompt"]).read_text(encoding="utf-8")
+        prompt_path = ROOT / ("prompts/judge_overall.md" if profile == "overall-only" else cfg["judge_prompt"])
+        prompt_text = prompt_path.read_text(encoding="utf-8")
+        manifest["factors"]["prompt_sha256"] = digest(prompt_text)
         for trace in traces:
-            grade, raw = judge_trace(trace, rubric, prompt_text, endpoint, cfg, args.version, args.generic)
+            grade, raw = judge_trace(trace, rubric, prompt_text, endpoint, cfg, args.version, args.generic, profile)
             grades.append(grade)
             write_json(folder / "raw" / (digest(trace.trace_id) + ".json"), raw)
             write_jsonl(folder / "grades.jsonl", grades)
         make_report(traces, grades, folder / "report")
+        write_json(folder / "phenomena.json", arm_phenomena(grades))
         finish(output, manifest, status="complete")
         print(output); return
     if cmd == "judge-robustness":
@@ -391,8 +422,11 @@ def execute(args, cfg, rubric):
             compare_judges({grades[0].judge_version: grades}, gold, output)
         print(output); return
     if cmd == "compare":
+        from .campaign import assert_arm_contrast
         paths = args.a + args.b
         manifests = [read(p / "manifest.json") for p in paths]
+        if any("factors" in manifest for manifest in manifests):
+            assert_arm_contrast(manifests[:len(args.a)], manifests[len(args.a):])
         if any(m.get("split") != "test" or not m.get("benchmark_complete") or m["status"] != "complete" for m in manifests):
             raise ValueError("comparison requires complete formal test runs")
         if len({protocol_signature(m) for m in manifests}) != 1:
@@ -456,6 +490,98 @@ def execute(args, cfg, rubric):
         if args.output.exists():
             raise ValueError("annotation output already exists")
         print(unblind_annotations(args.packets, args.mapping, args.output)); return
+    if cmd == "runtime-admit":
+        from .campaign import admission_record
+        output, manifest = new_run("runtime-admit", cfg)
+        record = admission_record()
+        write_json(output / "admission.json", record)
+        finish(output, manifest, status="complete", benchmark_complete=False, admission=record)
+        print(output); return
+    if cmd == "campaign-plan":
+        from .campaign import plan_body
+        print(json.dumps(plan_body(cfg, split_manifest()["splits"]), ensure_ascii=False, indent=2)); return
+    if cmd == "campaign-init":
+        from .campaign import init_campaign
+        target = ROOT / "runs" / "campaigns" / args.name
+        snapshots = {name: (ROOT / rel).read_text(encoding="utf-8")
+                     for name, rel in (("agent.md", cfg["agent_prompt"]), ("judge.md", cfg["judge_prompt"]),
+                                       ("retail.yaml", cfg["rubric"]))}
+        print(init_campaign(cfg, split_manifest()["splits"], target, snapshots)); return
+    if cmd == "freeze-campaign":
+        from .campaign import freeze_campaign
+        print(freeze_campaign(args.campaign)); return
+    if cmd == "generate-tasks":
+        from .synthetic import paired_drafts
+        parents = set(split_manifest()["splits"]["train"])
+        if args.parent not in parents:
+            raise ValueError("simulated tasks can only be drafted from a train parent")
+        if args.output.exists():
+            raise ValueError("do not overwrite task drafts")
+        endpoint = ModelEndpoint.from_env("generator")
+        answer, usage = endpoint.complete([
+            {"role": "system", "content": (ROOT / "prompts/generate_tasks.md").read_text(encoding="utf-8")},
+            {"role": "user", "content": json.dumps({"parent_task_id": args.parent}, ensure_ascii=False)}], cfg, json_mode=True)
+        parsed = json.loads(answer)
+        drafts = paired_drafts(args.parent, parsed["user_request"], list(parsed.get("tools") or []), parsed["end_state"])
+        write_json(args.output.with_suffix(".generator.json"), {"usage": usage, "answer": answer})
+        write_jsonl(args.output, drafts)
+        print(args.output); return
+    if cmd == "validate-tasks":
+        from .synthetic import screen_file
+        if args.output.exists():
+            raise ValueError("do not overwrite a screening log")
+        print(screen_file(args.drafts, set(split_manifest()["splits"]["train"]), args.output)); return
+    if cmd == "revise-agent":
+        from .optimize import revise_rounds, shared_diagnosis
+        if args.arm not in {"O", "N", "L", "L_NO_LOCATION", "L_SYNTHETIC"}:
+            raise ValueError("revision arm is not registered")
+        style = {"O": "O", "N": "N", "L": "L", "L_NO_LOCATION": "L_NO_LOCATION", "L_SYNTHETIC": "L"}[args.arm]
+        traces = traces_at(args.traces)
+        if any(t.split == "test" or t.source != "live" for t in traces):
+            raise ValueError("revision reads live train or dev traces only")
+        endpoint = ModelEndpoint.from_env("reflection")
+        grades = [Grade.model_validate(row) for row in read_jsonl(args.traces.with_name("grades.jsonl"))]
+        by_id = {grade.trace_id: grade for grade in grades}
+        items = [{"task_id": trace.task_id, "split": trace.split,
+                  "diagnosis": shared_diagnosis(trace, by_id[trace.trace_id])} for trace in traces]
+        prompt = (ROOT / cfg["agent_prompt"]).read_text(encoding="utf-8")
+        def propose(current, rendered, round_id):
+            answer, _ = endpoint.complete([{"role": "system", "content": (ROOT / "prompts/revise_agent.md").read_text(encoding="utf-8")},
+                                           {"role": "user", "content": json.dumps({"prompt": current, "round": round_id, "feedback": rendered}, ensure_ascii=False)}], cfg)
+            return answer
+        output, manifest = new_run("revise-agent", cfg, ["reflection"], prompt)
+        saved = revise_rounds(prompt, items, style, args.seed, propose)
+        write_json(output / "revisions.json", saved)
+        finish(output, manifest, status="complete", arm=args.arm, legacy=False)
+        print(output); return
+    if cmd == "judge-matrix":
+        from .campaign import matrix_plan
+        import yaml as yaml_lib
+        traces = traces_at(args.traces)
+        if not traces or any(t.source != "live" for t in traces):
+            raise ValueError("the ruler matrix requires live trajectories")
+        endpoint = ModelEndpoint.from_env("judge")
+        output, manifest = new_run("judge-matrix", cfg, ["judge"])
+        work_prompt = (ROOT / cfg["judge_prompt"]).read_text(encoding="utf-8")
+        overall_prompt = (ROOT / "prompts/judge_overall.md").read_text(encoding="utf-8")
+        work_rubric = rubric
+        prompt_snapshot = args.prompt_snapshot.read_text(encoding="utf-8") if args.prompt_snapshot else None
+        rubric_snapshot = yaml_lib.safe_load(args.rubric_snapshot.read_text(encoding="utf-8")) if args.rubric_snapshot else None
+        for spec in matrix_plan(prompt_snapshot is not None, rubric_snapshot is not None):
+            prompt_text = {"judge": work_prompt, "overall": overall_prompt, "snapshot": prompt_snapshot}[spec["prompt"]]
+            rubric_text = work_rubric if spec["rubric"] == "work" else rubric_snapshot
+            folder = output / spec["id"]
+            folder.mkdir()
+            grades = []
+            for trace in traces:
+                viewed = clean_trace(trace, spec["cleaning"])
+                grade, raw = judge_trace(viewed, rubric_text, prompt_text, endpoint, cfg, spec["id"], profile=spec["profile"])
+                grades.append(grade)
+                write_json(folder / "raw" / (digest(trace.trace_id) + ".json"), raw)
+            write_jsonl(folder / "grades.jsonl", grades)
+            write_json(folder / "phenomena.json", arm_phenomena(grades))
+        finish(output, manifest, status="complete", matrix=[row["id"] for row in matrix_plan(prompt_snapshot is not None, rubric_snapshot is not None)])
+        print(output); return
     raise ValueError("unhandled command")
 
 

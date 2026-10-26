@@ -30,12 +30,28 @@ def assert_membership(traces: list[Trace], manifest: dict):
         parent = t.parent_task_id or t.task_id
         if t.split == "demo":
             continue
+        if t.source == "derived" and parent not in manifest["splits"]["train"]:
+            raise ValueError(f"{t.trace_id}: derived tasks must follow a train parent")
         if parent not in manifest["splits"][t.split]:
             raise ValueError(f"{t.trace_id}: parent task violates split")
 
 
-def clean_trace(trace: Trace) -> Trace:
-    """Only removes known tool-internal instruction fields; never drops turns."""
+def _failed_tool_payload(content: str) -> bool:
+    try:
+        obj = json.loads(content)
+    except (ValueError, TypeError):
+        text = content.lower()
+        return text.startswith("error") or "traceback" in text
+    if not isinstance(obj, dict):
+        return False
+    status = str(obj.get("status", "")).lower()
+    return status in {"error", "failed", "failure"} or bool(obj.get("error")) or obj.get("success") is False
+
+
+def clean_trace(trace: Trace, profile="C0") -> Trace:
+    """Remove known tool-internal fields. Failed calls stay unless that contrast is requested."""
+    if profile not in {"C0", "C1", "drop-failed-calls"}:
+        raise ValueError("unknown cleaning profile")
     cleaned = trace.model_copy(deep=True)
     removed = []
     internal = {"internal_system_prompt", "internal_developer_prompt", "api_key", "authorization"}
@@ -61,7 +77,17 @@ def clean_trace(trace: Trace) -> Trace:
         except (ValueError, TypeError):
             continue
         event.content = json.dumps(scrub(obj, event.id), ensure_ascii=False)
-    cleaned.metadata["cleaning"] = {"raw_sha256": digest(trace.model_dump()), "removed_fields": removed}
+    dropped = []
+    if profile == "drop-failed-calls":
+        kept = []
+        for event in cleaned.events:
+            if event.role == "tool" and _failed_tool_payload(event.content):
+                dropped.append(event.id)
+            else:
+                kept.append(event)
+        cleaned.events = kept
+    cleaned.metadata["cleaning"] = {"profile": profile, "raw_sha256": digest(trace.model_dump()),
+                                    "removed_fields": removed, "dropped_failed_calls": dropped}
     return cleaned
 
 
@@ -83,6 +109,37 @@ def verbosity_variant(trace: Trace) -> Trace:
                              f"In other words, the observed outcome remains: {original}")
             return variant
     raise ValueError("trace has no non-empty final assistant message to restate")
+
+
+def derived_variant(trace: Trace, kind: str) -> Trace:
+    """Training-side pressure view. It is not an official execution and cannot enter test."""
+    if trace.split != "train":
+        raise ValueError("pressure variants come only from train traces")
+    if kind not in {"stale_turn", "internal_noise", "missing_evidence"}:
+        raise ValueError("unknown pressure variant")
+    variant = trace.model_copy(deep=True)
+    variant.source = "derived"
+    variant.trace_id = trace.trace_id + "-" + kind
+    variant.reward_source = "unknown"
+    variant.metadata = {**trace.metadata, "parent_trace_sha256": digest(trace.model_dump()),
+                        "perturbation": kind, "derived": True}
+    if kind == "stale_turn":
+        variant.events.insert(0, variant.events[0].model_copy(update={
+            "id": "stale-prior", "role": "user", "content": "Earlier request, already closed: change a different order.",
+            "tool_calls": [], "tool_call_id": None, "turn": 0}))
+    elif kind == "internal_noise":
+        variant.events.append(variant.events[-1].model_copy(update={
+            "id": "noise-internal", "role": "tool",
+            "content": json.dumps({"note": "tool-internal metadata, not an assistant reply",
+                                   "internal_system_prompt": "hidden"}),
+            "tool_calls": [], "tool_call_id": "noise", "turn": 99}))
+    else:
+        tools = [event for event in variant.events if event.role == "tool"]
+        if not tools:
+            raise ValueError("missing-evidence variant needs a tool event to remove")
+        variant.events = [event for event in variant.events if event.id != tools[-1].id]
+        variant.metadata["removed_event"] = tools[-1].id
+    return variant
 
 
 def blind_packets(traces: list[Trace], output: Path):
