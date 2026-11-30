@@ -1,4 +1,15 @@
+<div align="center">
+
 # 面向零售服务 Agent 的分层评测与失败归因驱动优化
+
+<p>
+  <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
+  <img src="https://img.shields.io/badge/Env-%CF%84--bench%20Retail-0F766E?style=flat-square" alt="tau-bench">
+  <img src="https://img.shields.io/badge/Eval-6--Layer%20Rubric%20%2B%20RCA-4338CA?style=flat-square" alt="6-Layer Rubric">
+  <img src="https://img.shields.io/badge/Stats-Paired%20Bootstrap%2095%25%20CI-B45309?style=flat-square" alt="Paired Bootstrap">
+</p>
+
+</div>
 
 以淘宝评测实践为流程参考，以 DeepAgents 为被测对象，以 τ-bench 零售任务为可执行环境。先看尺子是否和人一致，再看官方终态通过率是不是助手改出来的。
 
@@ -76,7 +87,7 @@ tests/         契约、隔离、统计、GEPA和τ适配检查
 本机环境与参考源码已经建立，下一步先读[真实五任务操作指南](docs/NEXT_STEPS.md)，配置.env并验收接口；无需重新搭建文件夹。原批准计划已归档到[PLAN.md](docs/PLAN.md)，每一项的实现位置、验证证据和待执行内容见[PLAN_CHECKLIST.md](docs/PLAN_CHECKLIST.md)。**“工程入口齐备”不等于“真实研究实验完成”。**
 
 ```powershell
-Set-Location C:\Users\33969\Documents\retail-agent-eval
+Set-Location <path-to-retail-agent-eval>
 $py = Join-Path $PWD '.venv\Scripts\python.exe'
 & $py -m retail_eval.run doctor
 & $py -m retail_eval.run demo
@@ -101,7 +112,7 @@ $py = Join-Path $PWD '.venv\Scripts\python.exe'
 Windows PowerShell、Python **3.12**。下面命令在项目根目录逐行执行。已有.venv时从设置`$py`开始，无需激活脚本或修改执行策略。
 
 ```powershell
-Set-Location C:\Users\33969\Documents\retail-agent-eval
+Set-Location <path-to-retail-agent-eval>
 py -3.12 -m venv .venv
 $py = Join-Path $PWD '.venv\Scripts\python.exe'
 & $py -m pip install -r requirements.lock.txt
